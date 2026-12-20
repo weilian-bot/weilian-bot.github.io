@@ -18,12 +18,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Download game page
+      - name: Download clean single-file game
         run: |
           set -e
-          curl -fsSL --retry 3 --retry-delay 5 -o index.html "https://ycnjyzdwvyw1.doubao.link/app/app_17k5v7vc4q4"
+          curl -fsSL --retry 3 --retry-delay 5 -o index.html "https://aka.doubaocdn.com/s/r16TMNYfdo"
           ls -l index.html
-          head -c 120 index.html
+          head -c 200 index.html
 
       - name: Commit index.html
         run: |
@@ -33,6 +33,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "no change"
           else
-            git commit -m "Import final build (mobile landscape)"
+            git commit -m "Import clean single-file build (mobile landscape)"
             git push
           fi
