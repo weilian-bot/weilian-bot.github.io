@@ -1,0 +1,515 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>海底无双大猎杀 · 割草肉鸽射击</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #01080a;
+    overflow: hidden;
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  #wrap {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+  }
+  canvas {
+    width: auto; height: 100vh;
+    max-width: 100vw;
+    touch-action: none;
+    cursor: crosshair;
+    display: block;
+  }
+  #boot {
+    position: fixed; inset: 0; background: #01080a;
+    display: flex; align-items: center; justify-content: center;
+    color: #6fd8c8; font-size: 14px; letter-spacing: 2px;
+    z-index: 9; transition: opacity .25s;
+  }
+  #hint {
+    position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%);
+    color: #6fd8c8; font-size: 12px; letter-spacing: 1px;
+    opacity: .55; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1080" height="607"></canvas></div>
+<div id="boot">正在载入深海…</div>
+<div id="hint" style="display:none">按住拖动走位 · 自动开火 · 升级三选一</div>
+
+<script src="js/core.js"></script>
+<script src="js/audio.js"></script>
+<script>
+(function () {
+  // ?clear=1 ：清空本机存档，回到全新号（只在明确带参数时执行，避免误删进度）
+  if (/(\?|&)clear=1/.test(location.search)) {
+    try {
+      var ks = [];
+      for (var ci = 0; ci < localStorage.length; ci++) {
+        var ck = localStorage.key(ci);
+        if (ck && ck.indexOf('deepsea') === 0) ks.push(ck);
+      }
+      for (var cj = 0; cj < ks.length; cj++) localStorage.removeItem(ks[cj]);
+    } catch (e) { }
+    // 去掉参数再重载：用 replaceState + reload 比 replace(pathname) 稳，
+    // 中文路径在 file:// 下做过一次编码，直接 replace 有时会解析成怪 URL
+    try { history.replaceState(null, '', location.pathname); } catch (e) { }
+    location.reload();
+    return;
+  }
+
+  var DEEPSEA = window.DEEPSEA;
+  if (!DEEPSEA) { var h = document.getElementById('hint'); if (h) { h.textContent = 'core.js 加载失败'; h.style.display = 'block'; } return; }
+
+  // 位图预热：背景/机体没就绪时画面会退回代码几何（三角礁石、三角机体），
+  // 所以先盖一层黑幕，图齐了（或 2.6 秒兜底）再放出来
+  var bootEl = document.getElementById('boot');
+  // ?shot=1 ：截图专用，直接不盖黑幕（否则快速截图会拍到半透明的「正在载入深海…」）
+  if (/(?:\?|&)shot=1/.test(location.search) && bootEl) { bootEl.style.display = 'none'; }
+  var preList = ['art/bg_canyon.jpg', 'art/bg_rift.jpg', 'art/bg_wreck.jpg', 'art/bg_reef.jpg', 'art/bg_vent.jpg', 'art/ship_deep.png',
+    'art/ship_star.png', 'art/ship_tide.png', 'art/ship_void.png'];
+  var preLeft = preList.length, bootDone = false, preFail = 0;
+  function dropBoot() {
+    if (bootDone) return;
+    bootDone = true;
+    try { document.title = preFail ? ('位图失败 ' + preFail + '/' + preList.length) : '位图就绪'; } catch (eT) { }
+    if (!bootEl) return;
+    bootEl.style.opacity = '0';
+    setTimeout(function () { if (bootEl && bootEl.parentNode) bootEl.parentNode.removeChild(bootEl); }, 280);
+  }
+  for (var pi2 = 0; pi2 < preList.length; pi2++) {
+    (function (src) {
+      var im2 = new Image();
+      im2.onload = function () { preLeft--; if (preLeft <= 0) dropBoot(); };
+      im2.onerror = function () { preFail++; preLeft--; if (preLeft <= 0) dropBoot(); };
+      im2.src = src;
+    })(preList[pi2]);
+  }
+  setTimeout(dropBoot, 2600);
+
+  var cv = document.getElementById('cv');
+  // 横屏：宽固定 1080，高按窗口比例算（16:9 → 607；20:9 → 486）
+  var W = 1080, H = Math.max(420, Math.min(900, Math.round(1080 * window.innerHeight / window.innerWidth)));
+  cv.width = W; cv.height = H;
+
+  var autoMode = /(\?|&)auto=1/.test(location.search) || /(\?|&)fight=1/.test(location.search);
+  if (autoMode) { var hEl = document.getElementById('hint'); if (hEl) hEl.style.display = 'none'; }
+  var audio = (!autoMode && window.DEEPSA_SFX) ? window.DEEPSA_SFX.createAudio({ volume: 0.58 }) : null;
+
+  var game = DEEPSEA.createGame({
+    canvas: cv,
+    audio: audio,
+    height: H,
+    storage: {
+      get: function (k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } },
+      set: function (k, v) { try { localStorage.setItem(k, v); } catch (e) { } }
+    }
+  });
+
+  if (location.search.indexOf('bgdbg=1') >= 0) window.__bgdbg = true;
+  // 黑幕撤不撤，看的是「游戏自己的位图」到位没有：只等预载完成还不够，
+  // 因为 core 里是另一批 Image 对象，谁先解码完不一定
+  var bootPoll = setInterval(function () {
+    var st = null;
+    try { st = game.debugArtState ? game.debugArtState() : null; } catch (eS) { st = null; }
+    if ((st && st.bgOk && st.shipOk) || bootDone) {
+      clearInterval(bootPoll);
+      dropBoot();
+    }
+  }, 120);
+
+  var pressed = false;
+
+  // ?tab=stage|equip|tech|ship|shop ：直接切到某个局外子页（截图和试看用）
+  var tabM = location.search.match(/tab=(\w+)/);
+  if (tabM && game.setHomeTab) game.setHomeTab(tabM[1]);
+  // ?giftdemo=1 ：把福利页摆成「第 4 天、已抽 52 次、手上还有一张体验卡」
+  if (/(?:\?|&)giftdemo=1/.test(location.search)) {
+    if (game.debugSetJoined) {
+      var gd0 = new Date(); gd0.setDate(gd0.getDate() - 3);
+      game.debugSetJoined(gd0.getFullYear() + '-' + (gd0.getMonth() + 1) + '-' + gd0.getDate());
+    }
+    if (game.debugSetPullTotal) game.debugSetPullTotal(52);
+  }
+  // ?newbiedemo=1 ：摆成第 7 天全开、一格没领（看 D1/D3/D5 三张体验卡与厚礼）
+  if (/(?:\?|&)newbiedemo=1/.test(location.search)) {
+    if (game.debugSetJoined) {
+      var nb0 = new Date(); nb0.setDate(nb0.getDate() - 6);
+      game.debugSetJoined(nb0.getFullYear() + '-' + (nb0.getMonth() + 1) + '-' + nb0.getDate());
+    }
+    if (game.debugSetPullTotal) game.debugSetPullTotal(20);
+  }
+  // ?carddemo=1 ：手上有一张没用的体验卡（看「一张卡两选一」的卡面）
+  if (/(?:\?|&)carddemo=1/.test(location.search)) {
+    if (game.debugSetJoined) {
+      var cd0 = new Date(); cd0.setDate(cd0.getDate() - 3);
+      game.debugSetJoined(cd0.getFullYear() + '-' + (cd0.getMonth() + 1) + '-' + cd0.getDate());
+    }
+    if (game.debugSetPullTotal) game.debugSetPullTotal(50);
+    if (game.debugSetTrialCard) game.debugSetTrialCard(1);
+  }
+  // ?trialenddemo=1 ：体验过期但练过级（看机库里的「体验到期 · 等级保留」）
+  if (/(?:\?|&)trialenddemo=1/.test(location.search)) {
+    if (game.debugSetPullTotal) game.debugSetPullTotal(50);
+    if (game.debugSetTrialCard) game.debugSetTrialCard(1);
+    if (game.debugSetCores) game.debugSetCores(5000);
+    if (game.debugStartTrial) game.debugStartTrial(5);
+    if (game.debugUpShip) { game.debugUpShip(5); game.debugUpShip(5); game.debugUpShip(5); }
+    if (game.debugExpireTrial) game.debugExpireTrial();
+  }
+  if (/(?:\?|&)trialdemo=1/.test(location.search)) {
+    if (game.debugSetJoined) {
+      var td0 = new Date(); td0.setDate(td0.getDate() - 3);
+      game.debugSetJoined(td0.getFullYear() + '-' + (td0.getMonth() + 1) + '-' + td0.getDate());
+    }
+    if (game.debugSetPullTotal) game.debugSetPullTotal(50);
+    if (game.debugSetTrialCard) game.debugSetTrialCard(1);
+    if (game.debugStartTrial) game.debugStartTrial(5);
+  }
+  // ?stardemo=1 ：把前五关摆成「已打到 13 星」，看章节奖励条和关卡网格的星
+  if (/(?:\?|&)stardemo=1/.test(location.search)) {
+    if (game.debugStageWin) game.debugStageWin(10);
+    if (game.debugSetStars) for (var sq = 1; sq <= 5; sq++) game.debugSetStars(sq, sq <= 3 ? 3 : 2);
+  }
+  // ?overdemo=N ：直接摆一张第 N 关三星通关的结算页
+  var odM = location.search.match(/overdemo=(\d+)/);
+  if (odM && game.debugOverDemo) game.debugOverDemo(parseInt(odM[1], 10));
+  // ?rcydemo=1 ：资源退回页摆出「有强化可退」的状态（截图用）
+  if (/(?:\?|&)rcydemo=1/.test(location.search)) {
+    if (game.debugSetTech) { game.debugSetTech('gun', 3); game.debugSetTech('cd', 2); }
+    if (game.debugSetShipLv) game.debugSetShipLv(0, 4);
+    if (game.debugEqSet) game.debugEqSet(2);
+  }
+  // ?pulldemo=1|10 ：商店页直接抽一次并停在结果面板上（截图 / 试看用）
+  var pdM = location.search.match(/pulldemo=(\d+)/);
+  if (pdM && game.debugPullDemo) game.debugPullDemo(parseInt(pdM[1], 10));
+  // ?tcat=1|2 ：任务页直接切到某个分类（0 主线 / 1 养成 / 2 支线）
+  var tcatM = location.search.match(/tcat=(\d)/);
+  if (tcatM && game.setTaskCat) game.setTaskCat(parseInt(tcatM[1], 10));
+  // ?ultdemo=frost|flame|arc|none ：落地后直接放一次大招，用来看元素附着的弹体
+  var udM = location.search.match(/ultdemo=(\w+)/);
+  if (udM && game.debugUltDemo) {
+    var udTimer = setInterval(function () {
+      if (still) { clearInterval(udTimer); return; }   // still 模式在下面同步放，避免放两次
+      if (game.getState && game.getState() === 'playing') {
+        clearInterval(udTimer);
+        game.debugUltDemo(udM[1]);
+      }
+    }, 50);
+  }
+  // ?stab=1|3 ：关卡页直接切到精英 / 副本 tab（截图用）
+  var stabM = location.search.match(/stab=(\d)/);
+  if (stabM && game.setStageTab) game.setStageTab(parseInt(stabM[1], 10));
+  // ?taskdemo=1 ：把任务计数摆成「有可领的」状态（截图用）
+  if (/(?:\?|&)taskdemo=1/.test(location.search) && game.debugTaskDemo) game.debugTaskDemo();
+  // ?taskclaim=N ：只领前 N 条，截「中间态」的任务页（看排版有没有被压叠）
+  var tcM = location.search.match(/taskclaim=(\d+)/);
+  if (tcM && game.debugTaskClaimFirst) game.debugTaskClaimFirst(parseInt(tcM[1], 10));
+  var cmM = location.search.match(/taskclear=(\d+)/);
+  if (cmM && game.debugSetClearMax) game.debugSetClearMax(parseInt(cmM[1], 10));
+  // ?taskallclaim=1 ：把所有能领的都领掉，看「线走完了」的空态
+  if (/(?:\?|&)taskallclaim=1/.test(location.search) && game.debugTaskClaimAll) game.debugTaskClaimAll();
+  // ?eqdemo=1 ：装备页摆出「已锁定 + 待裁决」的演示状态（截图用）
+  if (/(\?|&)eqdemo=1/.test(location.search) && game.debugEqDemo) game.debugEqDemo();
+  // ?bagdemo=1 ：往背包塞四件不同品质的掉落（截图用）
+  if (/(\?|&)bagdemo=1/.test(location.search) && game.debugBagDemo) game.debugBagDemo();
+  // ?eqset=2 ：全身 6 件同一品质，看套装共鸣（0 普通 / 1 稀有 / 2 史诗 / 3 传说）
+  var setM = location.search.match(/eqset=(\d)/);
+  if (setM && game.debugEqSet) game.debugEqSet(parseInt(setM[1], 10));
+  // ?eqall=1 ：六件套装 + 背包四件，一页看全（截图用；放最后，免得被 eqset 清空背包）
+  if (/(\?|&)eqall=1/.test(location.search)) {
+    if (game.debugEqSet) game.debugEqSet(2);
+    if (game.debugBagDemo) game.debugBagDemo();
+  }
+  // ?scrapdemo=1 ：摆出分解确认浮层
+  if (/(\?|&)scrapdemo=1/.test(location.search) && game.debugScrapDemo) game.debugScrapDemo();
+  // ?setdemo=2 ：装备页 + 全身套装 + 背包演示（一个参数搞定，headless 截图时 URL 里带 & 会被吞）
+  var sdM = location.search.match(/setdemo=(\d)/);
+  if (sdM) {
+    if (game.setHomeTab) game.setHomeTab('equip');
+    if (game.debugEqSet) game.debugEqSet(parseInt(sdM[1], 10));
+    if (game.debugBagDemo) game.debugBagDemo();
+  }
+  // ?setone=N ：六件全挂同一套（N = 0 深潜 / 1 铁壁 / 2 雷引 / 3 疾风），看 6/6 的金色档
+  var soM = location.search.match(/setone=(\d)/);
+  if (soM && game.debugEqSetOne) {
+    if (game.setHomeTab) game.setHomeTab('equip');
+    game.debugEqSetOne(parseInt(soM[1], 10), 4);
+    if (game.debugBagDemo) game.debugBagDemo();
+  }
+  // ?setn=0,5 ：主套只穿 n 件，看 3 件（数值）/ 5 件（机制）这两档
+  var snM = location.search.match(/setn=(\d),(\d)/);
+  if (snM && game.debugEqSetN) {
+    if (game.setHomeTab) game.setHomeTab('equip');
+    game.debugEqSetN(parseInt(snM[1], 10), parseInt(snM[2], 10));
+    if (game.debugBagDemo) game.debugBagDemo();
+  }
+  // ?scraponly=1 ：装备页 + 分解确认浮层
+  if (/(\?|&)scraponly=1/.test(location.search)) {
+    if (game.setHomeTab) game.setHomeTab('equip');
+    if (game.debugScrapDemo) game.debugScrapDemo();
+  }
+  // ?eqlong=1 ：摆出长按详情浮层（截图用）
+  if (/(\?|&)eqlong=1/.test(location.search) && game.debugEqTip) game.debugEqTip('slot', 0);
+  if (/(\?|&)eqlongbag=1/.test(location.search) && game.debugEqTip) game.debugEqTip('bag', 0);
+  // ?rift=1 ：立刻撕开一个深渊裂口（截图用）
+  if (/(\?|&)rift=1/.test(location.search) && game.debugSpawnRift) game.debugSpawnRift();  var cxM = location.search.match(/cx=(\d)/);
+  if (cxM && game.setCodexTab) game.setCodexTab(parseInt(cxM[1], 10));
+
+  function toDesign(clientX, clientY) {
+    var r = cv.getBoundingClientRect();
+    return {
+      x: (clientX - r.left) / r.width * W,
+      y: (clientY - r.top) / r.height * H
+    };
+  }
+
+  function down(e) {
+    e.preventDefault();
+    pressed = true;
+    if (audio) audio.unlock();
+    var p = toDesign(e.clientX, e.clientY);
+    game.setPointer(p.x, p.y, true);
+  }
+  function move(e) {
+    if (!pressed) {                    // 没按住：只更新悬停高亮，不当走位操作
+      var hp = toDesign(e.clientX, e.clientY);
+      game.setHover(hp.x, hp.y);
+      return;
+    }
+    var p = toDesign(e.clientX, e.clientY);
+    game.setPointer(p.x, p.y, true);
+  }
+  function up() { pressed = false; game.release(); }
+
+  cv.addEventListener('pointerdown', down);
+  cv.addEventListener('pointermove', move);
+  cv.addEventListener('pointerleave', function () { game.setHover(-1, -1); });
+  window.addEventListener('pointerup', up);
+  window.addEventListener('pointercancel', up);
+  cv.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+
+  // 键盘 1/2/3 也能选卡（桌面端顺手）
+  window.addEventListener('keydown', function (e) {
+    if (game.getState() !== 'levelup') return;
+    var k = e.key;
+    if (k === '1' || k === '2' || k === '3') game.pickCard(parseInt(k, 10) - 1);
+  });
+
+  // 鼠标指针跟着状态走：选卡时是手型，其他时候是准星
+  var lastCursor = '';
+  function syncCursor() {
+    var want = game.getState() === 'levelup' ? 'pointer' : 'crosshair';
+    if (want !== lastCursor) { lastCursor = want; cv.style.cursor = want; }
+  }
+
+  // 截图/自动演示模式：play.html?auto=1&warm=1200
+  // warm 表示先空跑 N 帧再开始渲染，用于截取中盘战斗画面
+  // 加 &pick=1 会在升级时自动选第一张卡，用来长跑到中后期
+  var auto = autoMode;
+  var autoPick = /(\?|&)pick=1/.test(location.search) || /(\?|&)fight=1/.test(location.search);
+
+  // 演示模式：不点鼠标也要会走位，否则站着被撞死，截不到中盘
+  var autoT = 0;
+  function demoTick(dt) {
+    autoT += dt;
+    var x = 540 + Math.sin(autoT * 1.15) * 330;
+    var y = H * 0.55 + Math.sin(autoT * 2.2) * H * 0.2;
+    game.setPointer(x, y, true);
+  }
+
+  // 静帧模式：预热后只渲染一帧就停，供无头截图用（常驻 rAF 会让截图等不到空闲）
+  var still = /(\?|&)still=1/.test(location.search);
+
+  if (auto) {
+    pressed = true;
+    var m = location.search.match(/warm=(\d+)/);
+    var warm = m ? parseInt(m[1], 10) : (/(\?|&)fight=1/.test(location.search) ? 320 : 0);
+    // 有预热帧或是专门截战斗的，就先真的开局；warm=0 留给准备界面截图
+    var isBossShot = /(\?|&)bossshot=1/.test(location.search);
+    var isWinShot = /(\?|&)winshot=1/.test(location.search);
+    // ?allship=1：八艘全解锁，配合 ship= 直接开典藏舰打一场看效果
+    if (/(\?|&)allship=1/.test(location.search) && game.debugUnlockAllShips) game.debugUnlockAllShips();
+    // 换船要在 begin 之前设：reset 里读 meta.ship 决定弹道
+    if (/(\?|&)ship=(\d)/.test(location.search) && game.debugSetShip) {
+      var sm2 = location.search.match(/ship=(\d)/);
+      if (sm2) game.debugSetShip(parseInt(sm2[1], 10));
+    }
+    // ?stage=N：直接把这一局设成第 N 关（截图看深关背景/难度）
+    var stg = location.search.match(/stage=(\d+)/);
+    if (stg && game.debugSetStage) game.debugSetStage(parseInt(stg[1], 10));
+    if ((warm > 0 || isBossShot || isWinShot) && game.getState() === 'ready') game.begin();
+    if (/(\?|&)wing=1/.test(location.search) && game.debugGiveWings) game.debugGiveWings();
+    if (/(\?|&)lines=1/.test(location.search) && game.debugMaxLines) game.debugMaxLines();
+    // ?sw=N：把已通关进度推到第 N 关（截图看「副本已解锁」的主页状态）
+    var swm = location.search.match(/sw=(\d+)/);
+    if (swm && game.debugStageWin) game.debugStageWin(parseInt(swm[1], 10));
+    // ?skilldemo=<流派id>&llv=<1..5>：只开一条流派并摆出现场（逐条截图验收特效）
+    var sdm = location.search.match(/skilldemo=([a-z]+)/);
+    if (sdm && game.debugSkillDemo) {
+      var slv = location.search.match(/llv=(\d)/);
+      game.debugSkillDemo(sdm[1], slv ? parseInt(slv[1], 10) : 3);
+    }
+    // ?banner=<流派id>&blv=1..5：放一次完整的「选卡演出」，用于逐条截图验收
+    var bnm = location.search.match(/banner=([a-z]+)/);
+    var blvM = location.search.match(/blv=(\d)/);
+    // ?venom=1|2|3 ：腐蚀点到指定等级（必须在 begin 之后，reset 会把流派清零）
+    var vnm = location.search.match(/venom=(\d)/);
+    if (vnm && game.debugSetLine) game.debugSetLine('venom', parseInt(vnm[1], 10));
+    if (/(\?|&)venomdemo=1/.test(location.search) && game.debugVenomDemo) game.debugVenomDemo();
+    if (/(\?|&)fuse=/.test(location.search) && game.debugGiveFuse) {
+      var fm2 = location.search.match(/fuse=([a-z_]+)/);
+      if (fm2) game.debugGiveFuse('fu_' + fm2[1]);
+    }
+    for (var i = 0; i < warm; i++) {
+      demoTick(1 / 60);
+      game.update(1 / 60);
+      if (autoPick && game.getState() === 'levelup') game.pickCard(0);
+    }
+    // ?toast=1 ：强制显示「本局获得」横幅（截图用，必须放在预热之后，否则会被预热走掉）
+    if (/(\?|&)toast=1/.test(location.search) && game.debugToast) game.debugToast();
+    // ?banner=<流派id>&blv=N ：选卡演出也必须放在预热之后，否则预热期间就播完了
+    if (bnm && game.debugSkillBanner) {
+      game.debugSkillBanner(bnm[1], blvM ? parseInt(blvM[1], 10) : 1);
+      // 截图用：再空跑若干帧，让横幅从左边滑到位（只在 still/截图模式里做）
+      // ?blframe=N 可改帧数：闪电/落雷 0.22 秒就没了，要截它们得少跑几帧
+      var bfM = location.search.match(/blframe=(\d+)/);
+      var bframes = bfM ? parseInt(bfM[1], 10) : 18;
+      if (still) for (var bi2 = 0; bi2 < bframes; bi2++) game.update(1 / 60);
+    }
+    // ?punch=0.8&slow=0.4 ：手动触发一次镜头缩放脉冲（+子弹时间），截图验收顿帧/冲击波用
+    var pnm = location.search.match(/(?:\?|&)punch=([0-9.]+)/);
+    if (pnm && game.debugShock) {
+      var slm = location.search.match(/(?:\?|&)slow=([0-9.]+)/);
+      game.debugShock(parseFloat(pnm[1]), slm ? parseFloat(slm[1]) : 0);
+      // 静帧模式里 pulse 会自然衰减，先只走 2 帧让画面停在峰值附近
+      if (still) for (var pi2 = 0; pi2 < 2; pi2++) game.update(1 / 60);
+    }
+    // ?rift=1 也必须放在预热之后，否则裂口在预热期间就过期了
+    if (/(\?|&)rift=1/.test(location.search) && game.debugSpawnRift) game.debugSpawnRift();
+    // ?sum=1 ：直接把大招召唤出来的僚机摆进画面（截图用）
+    if (/(\?|&)sum=1/.test(location.search) && game.debugSummons) game.debugSummons();
+    // ?mix=1 ：六种怪各摆一只（截图用，看美术差异）
+    // 延后一点摆：?fight=1 会把局面重开，早摆的怪会被清掉
+    if (/(\?|&)mix=1/.test(location.search) && game.debugMix) {
+      setTimeout(function () { game.debugMix(); }, 520);
+    }
+    // ?boss=N ：直接把第 N 只 Boss 摆进场（截图用）
+    var bm = location.search.match(/(?:\?|&)boss=(\d+)/);
+    if (bm && game.debugBoss) game.debugBoss(parseInt(bm[1], 10) % 5);
+    // ?bosslow=0.2 ：把 Boss 血压到 20%，直接看第三档（最阴）弹幕
+    var blw = location.search.match(/(?:\?|&)bosslow=([0-9.]+)/);
+    if (blw && game.debugBossHp) game.debugBossHp(parseFloat(blw[1]));
+    // ?bosslock=0.2 ：同上，但 Boss 不掉血（截图看完整编排）
+    var blk = location.search.match(/(?:\?|&)bosslock=([0-9.]+)/);
+    if (blk && game.debugBossLock) game.debugBossLock(parseFloat(blk[1]));
+    // ?bosswarm=N ：Boss 摆好之后再空跑 N 帧，弹幕才铺满屏
+    var bw = location.search.match(/(?:\?|&)bosswarm=(\d+)/);
+    if (bw) {
+      for (var bwi = 0; bwi < parseInt(bw[1], 10); bwi++) {
+        if (game.getState() === 'levelup') game.pickCard(0);
+        game.update(1 / 60);
+      }
+    }
+    // ?lives=99 ：截图用，给很多命，长跑弹幕不结算
+    var lvm = location.search.match(/(?:\?|&)lives=(\d+)/);
+    if (lvm && game.debugSetLives) game.debugSetLives(parseInt(lvm[1], 10));
+    // ?ultready=1 ：把终极技充能直接推满（截图看「点击释放」的跳动按钮）
+    if (/(\?|&)ultready=1/.test(location.search) && game.debugSetUltCharge) game.debugSetUltCharge(9999);
+    // ?autob=1 ：开局就打开自动战斗（自动选推荐卡 + 自动躲弹 + 满能放大招），测试用
+    if (/(\?|&)autob=1/.test(location.search) && game.debugAuto) game.debugAuto(true);
+    // ?dgdrop=N ：直接进装备副本第 N 档并结算一次（截图看掉落卡与套装徽记）
+    var dgd = location.search.match(/dgdrop=(\d)/);
+    if (dgd && game.debugEnterDungeon && game.debugStageClear) {
+      game.debugStageWin(20);
+      game.debugEnterDungeon('eq', Math.max(1, Math.min(4, parseInt(dgd[1], 10))));
+      game.debugStageClear();
+    }
+    // ?mdrop=N ：主线第 N 关直接结算一次（截图看主线掉落卡，2 件居中）
+    var mdp = location.search.match(/mdrop=(\d+)/);
+    if (mdp && game.debugStageClear) {
+      game.debugStageWin(Math.max(0, parseInt(mdp[1], 10) - 1));
+      game.debugStageClear();
+    }
+    // ?cardsdemo=1|2 ：固定摆出「紫卡 + 机制卡 + 普通射速」这一幕，验收推荐打分
+    var cdm = location.search.match(/cardsdemo=(\d)/);
+    if (cdm && game.debugCardsDemo) game.debugCardsDemo(parseInt(cdm[1], 10));
+    // ?venom=1|2|3 ：直接把腐蚀点到指定等级（截图验收毒雾特效）
+    // ?dungeon=eq5 ：直接翻到副本页并选中某一档（装备副本按关卡号 5/10/15/20 映射到 1..4 档）
+    var dgm = location.search.match(/dungeon=(eq)(\d+)/);
+    if (dgm && game.debugOpenDungeonPage) {
+      var dno2 = parseInt(dgm[2], 10);
+      var dtier2 = Math.max(1, Math.min(4, Math.round(dno2 / 5)));
+      game.debugOpenDungeonPage(dgm[1], dtier2);
+    }
+    // ?dgeq=1 ：全身换成副本强化件（看装备页的 ◆ 与长按详情）
+    if (/(\?|&)dgeq=1/.test(location.search) && game.debugDungeonEqDemo) game.debugDungeonEqDemo();
+    // ?eqtip=N ：直接摆出第 N 个部位的长按详情浮层
+    var etp = location.search.match(/eqtip=(\d)/);
+    if (etp && game.debugEqTip) game.debugEqTip('slot', parseInt(etp[1], 10));
+    if (/(?:\?|&)stat=1/.test(location.search)) {
+      var dbgDiv = document.createElement('div');
+      dbgDiv.style.cssText = 'position:fixed;left:10px;top:62%;z-index:99;background:#000;color:#9fe;font:28px monospace;padding:8px';
+      dbgDiv.textContent = 'eb=' + (game.debugEBulletCount ? game.debugEBulletCount() : -1)
+        + ' wave=' + (game.getStats && game.getStats().wave);
+      document.body.appendChild(dbgDiv);
+    }
+    if (still) {
+      // ?powdemo=1 ：装备页先渲染基线，再换满装备触发「战力 +N」，专门截提升飘字
+      if (/(?:\?|&)powdemo=1/.test(location.search) && game.debugEqSet) {
+        if (game.setHomeTab) game.setHomeTab('equip');
+        game.render();
+        if (game.debugGiveCores) game.debugGiveCores(99999);
+        game.debugEqSet(2);
+        if (game.debugGiveCores) game.debugGiveCores(0);
+        game.render();
+        return;
+      }
+      // 截图模式：入场动画直接拨到完成态，可选注入一个悬停坐标看高亮效果
+      // ?ultdemo=star|wave|void + ?ultframe=N：同步放大招并再跑 N 帧，截到大招的中段
+      if (udM && game.debugUltDemo) {
+        game.debugUltDemo(udM[1]);
+        var ufm = location.search.match(/ultframe=(\d+)/);
+        var ufn = ufm ? parseInt(ufm[1], 10) : 0;
+        for (var ufi = 0; ufi < ufn; ufi++) game.update(1 / 60);
+      }
+      if (/(\?|&)pause=1/.test(location.search)) {
+        game.release();                     // 先松开，否则 wasActive 还是 true，按不下去
+        game.setPointer(1008, 124, true);   // 右上角暂停方块
+      }
+      if (/(\?|&)ultcard=1/.test(location.search) && game.debugShowUlt) game.debugShowUlt();
+      if (/(\?|&)fusecard=1/.test(location.search) && game.debugShowFuseCard) game.debugShowFuseCard('fu_frostburst');
+      if (/(\?|&)fuseguide=1/.test(location.search) && game.debugFuseGuide) game.debugFuseGuide();
+      if (/(\?|&)bossshot=1/.test(location.search) && game.debugShowBoss) game.debugShowBoss();
+      if (/(\?|&)winshot=1/.test(location.search) && game.debugWin) game.debugWin();
+      if (game.debugSettleLevelUp) game.debugSettleLevelUp();
+      if (/(\?|&)hover=1/.test(location.search)) game.setHover(540, 950);
+      if (/(\?|&)fxshot=1/.test(location.search) && game.debugFxShow) game.debugFxShow();
+      game.render();
+      return;
+    }
+  }
+
+  var last = 0;
+  function loop(ts) {
+    requestAnimationFrame(loop);
+    var dt = last ? (ts - last) / 1000 : 0.016;
+    last = ts;
+    if (dt > 0.05) dt = 0.05;
+    if (auto) demoTick(dt);
+    game.update(dt);
+    if (autoPick && game.getState() === 'levelup') game.pickCard(0);
+    game.render();
+    syncCursor();
+  }
+  requestAnimationFrame(loop);
+
+  // 方便你在控制台看状态：window.__game.getStats()
+  window.__game = game;
+})();
+</script>
+</body>
+</html>
